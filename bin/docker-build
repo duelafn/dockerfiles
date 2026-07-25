@@ -497,11 +497,13 @@ action upkeep => sub {
     my ($action, $conffile, @images) = @_;
     my $conf = LoadFile($conffile);
     $$conf{apt_proxy} = $OPT{apt_proxy} if defined($OPT{apt_proxy});
-    my @img = get_images($conf, @images);
-    my (@services, @rm_images, @rm_saves, %updated);
+    my @img = get_images($conf, @images); # `Image` objects from config.
+    my (@services, @rm_images, @rm_saves, %updated, %pruned);
     for my $img (@img) {
         next if @images and $OPT{only} and !grep $_ eq $img->key, @images;
-        push @rm_images, prune_revisions($img->rc, $img->prune) if $img->prune;
+        # NOTE: Custom prune configs when both "cmminc/puppet:deb13" and "cmminc/puppet:deb12"
+        # appear in config file are not supported (undefined behavior).
+        push @rm_images, prune_revisions($img->rc, $img->prune, $conf) if $img->prune and !$pruned{$img->rc}++;
         push @rm_saves, $img->old_saves;
 
         # Skip updating image if newer than requested horizon
@@ -635,6 +637,13 @@ sub _get_images($conf, $key, $img, $all, $done) {
     return @rv;
 }
 
+# Load a collection of `Image` objects.
+#
+# If @images is empty, loads all images listed in $conf with `build` true.
+#
+# The returned image list will contain one `Image` per unique requested image, plus
+# any prerequisite images. Prerequisites will appear before their dependents.
+# External prerequisites are included only when `pull_others` is enabled.
 sub get_images($conf, @images) {
     my (%image, %done);
     @images = keys %{$$conf{images}} unless @images;
@@ -792,20 +801,58 @@ sub get_removable_images {
     return safe_pipe { chomp => 1 }, [qw/ docker images -qaf dangling=true /];# The <none> images
 }
 
-sub prune_revisions($repo, $conf) {
+# prune_revisions($repo, $prune, $conf)
+#
+# Called by upkeep for each config-file image (or remote, e.g., `debian`).
+#
+# $repo is a user-provided repository name (exlcudes tag) which may,
+#
+# - have other aliases (e.g., user "utgllc/samba" is also "example.com:1234/utgllc/samba" and "samba")
+# - have tags which may not follow conventions (:latest, :deb13, :r13.5, :moo)
+#
+# $prune is a prune policy configuration to apply.
+# $conf is the site configuration.
+#
+# This function gathers all images which are tagged in the provided repo. It then
+# applies the provided prune configuration on those images and returns a list of
+# image tags which should be pruned.
+#
+# - This function only matches images with a tag matching `r#.#`, `r#`, `#.#`, `#`.
+#   If an image has no such tag it will not be pruned.
+#
+# - This function considers versioned conf-file images. If the config file has a
+#   specifically named image with tag (e.g., "cmminc/puppet:deb11") that appears in
+#   the images list, then that image major version will be considered active and
+#   eligible for minor version preservation. It will count toward the major version
+#   count but may result in keeping additional major versions.
+#
+sub prune_revisions($repo, $prune, $conf) {
     state $image = images();
     state $running = { map +($$_{Image} => 1), grep defined($$_{Image}), @{inspect(@{containers()})} };
-
     return unless $$image{$repo};
-    my @item = map +{ tag => $_, img => $$image{$repo}{$_} }, rnatsort keys %{$$image{$repo}};
 
-    return map "$repo:$$_{tag}",
-    calculate_prune(
-        \@item, $conf,
-        key   => sub($item) { $repo },
-        major => sub($item) { ($$item{tag} =~ /^r?(\d+)(?:\.(\d+))?$/) ? $1 : undef },
+    # Group by image ID so each image is represented once. "tags" is list of tags
+    # that occur for the user-provided repo name, not any other aliases.
+    #
+    # @item is built so that larger tags appear before smaller tags (naturally sorted).
+    my (%img, @item);
+    for my $tag (rnatsort keys %{$$image{$repo}}) {
+        my $data = $$image{$repo}{$tag};
+        unless ($img{$$data{Id}}) {
+            push @item, { img => $data, tags => [] };
+            $img{$$data{Id}} = $item[-1];
+        }
+        push @{$img{$$data{Id}}{tags}}, $tag;
+    }
+
+    # Running and actively configured tagged images need to be kept.
+    my %keep = (%$running, map +($_, 2), keys %{$$conf{images} // {}});
+
+    return map @{$$_{img}{RepoTags}}, calculate_prune(
+        \@item, $prune,
+        major => sub($item) { for (@{$$item{tags}}) { return $1 if /^r?(\d+)(?:\.\d+)?$/; } undef },
         mtime => sub($item) { parse_date($$item{img}{Created})->epoch },
-        keep  => sub($item) { $$running{$$item{img}{Id}} },
+        keep  => sub($item) { grep($keep{$_}, @{$$item{img}{RepoTags}}) ? 2 : $keep{$$item{img}{Id}} },
     );
 }
 
@@ -839,9 +886,11 @@ sub max($n, @x) {
 #
 # - mtime => Fn($item) -> int: [REQUIRED] Function extracting epoch timestamp of item modification time.
 #
-# - keep => Fn($item) -> bool: [OPTIONAL] Function to override pruning, only called if item would
-#                              otherwise be pruned. Such items are excluded from "history" count.
-#                              To exclude item from major/minor counts, return undef from key.
+# - keep  => Fn($item) -> int: [OPTIONAL] Function to override pruning. "Keep"s participate in all accounting.
+#                              Return value decides keep type:
+#                              - false: Do not override
+#                              - 1: Keep item
+#                              - 2: Keep item as a valid major, preserve minors also
 #
 # Returns
 #
@@ -853,34 +902,45 @@ sub calculate_prune($items, $conf, %o) {
     my $keep_minor   = max(1, $$conf{minor});
     my $keep_history = max(1, $$conf{history});
     my $keep_time    = parse_date(($$conf{keep} || "1 day") . ' ago')->epoch;
-    my (%hist, %keys, @prune);
+    my (%hist, %keys, @prune, %major);
     for my $item (@$items) {
         my $key = $o{key} ? $o{key}->($item) : "_";
         next unless defined($key);
         my $mm = $o{major}->($item);
         next unless defined($mm);
 
-        my $keep = 0;
+        my $keep = ($o{keep} and $o{keep}->($item)) // 0;
+        $major{$key}{$mm} = 1 if $keep == 2;
         $keys{$key}{$mm} += 1;
-        # Keep if this is a new major and have not exceeded $keep_major
+        # Keep if have not exceeded $keep_major or if a forced major
         # Keep minors only if a major is kept and have not exceeded $keep_minor
-        $keep = 1 if keys(%{$keys{$key}}) <= $keep_major and $keys{$key}{$mm} <= $keep_minor;
+        $keep = 1 if ($major{$key}{$mm} or keys(%{$keys{$key}}) <= $keep_major) and $keys{$key}{$mm} <= $keep_minor;
         # Keep if keep count has not exceeded $keep_history
         $keep = 1 if ($hist{$key} // 0) < $keep_history;
         # Keep if too new
         $keep = 1 if !$keep and $keep_time < $o{mtime}->($item);
 
         $hist{$key} += 1 if $keep;
-        next if $keep or ($o{keep} and $o{keep}->($item));
+        next if $keep;
         push @prune, $item;
     }
     return @prune;
 }
 
+# Build structure of all tagged images on the system, not just those in the build config.
+#
+# Returns: {
+#     REPO => { TAG => inspect(IMAGE_ID) }
+# }
 sub images {
     # skip first line (header)
     my (undef, @rows) = qx| docker images --no-trunc |;
     my (%repo, %id);
+    # REPOSITORY                      TAG            IMAGE ID                                                                  CREATED         SIZE
+    # example.com:1234/utgllc/samba   deb13          sha256:721eb263965ad7db2815ef21d79a6e2e2bf6e7c123d9d3a1ca05148adefd150c   3 hours ago     331MB
+    # example.com:1234/utgllc/samba   r13.5          sha256:721eb263965ad7db2815ef21d79a6e2e2bf6e7c123d9d3a1ca05148adefd150c   3 hours ago     331MB
+    # samba                           deb13          sha256:721eb263965ad7db2815ef21d79a6e2e2bf6e7c123d9d3a1ca05148adefd150c   3 hours ago     331MB
+    # utgllc/samba                    deb13          sha256:721eb263965ad7db2815ef21d79a6e2e2bf6e7c123d9d3a1ca05148adefd150c   3 hours ago     331MB
     for (@rows) {
         my ($repo, $tag, $id) = split;
         next if $repo eq '<none>' or $tag eq '<none>';
@@ -904,10 +964,35 @@ sub containers {
     return \@ids;
 }
 
+# Output from docker inspect. Operates on a list and returns an arrayref.
+#
+# Inspect hashes are large, some example keys from an image ID: {
+#   Architecture => 'amd64'
+#   Author => 'Dean Serenevy <dean@serenevy.net>'
+#   Config => {
+#      Cmd => [ '/bin/sh', '-c', 'exec docker/run' ]
+#      Domainname => ''
+#      ExposedPorts => { '5000/tcp' => {} }
+#      Hostname => ''
+#      Volumes => { '/www' => {} }
+#   }
+#   Created => '2026-06-14T15:09:37.289165301-04:00'
+#   Id => 'sha256:1ab93de23bb7c48895132e72c1ec06c61492afdd8f2104e87ceaa65f9495090b'
+#   Os => 'linux'
+#   Parent => ''
+#   RepoTags => [ 'duelafn/starman:deb13', 'duelafn/starman:r13.0', 'starman:deb13' ]
+#   Size => 232156259
+# }
 sub inspect {
+    state $cache = {};
     die "Unexpected IDs: @_" if grep !/\A(?:sha256:)?[0-9a-fA-F]+\z/, @_;
     return [] unless @_;
-    decode_json(qx| docker inspect @_ |);
+    my @need = grep !exists($$cache{$_}), @_;
+    if (@need) {
+        my $rv = decode_json(qx| docker inspect @need |);
+        $$cache{$need[$_]} = $$rv[$_] for 0..$#need;
+    }
+    [ map $$cache{$_}, @_ ]
 }
 
 
