@@ -794,8 +794,7 @@ sub get_removable_images {
 
 sub prune_revisions($repo, $conf) {
     state $image = images();
-    state $running = { map +($_ => 1), containers() };
-    state $key_length = %$running ? length((keys %$running)[0]) : 0;
+    state $running = { map +($$_{Image} => 1), grep defined($$_{Image}), @{inspect(@{containers()})} };
 
     return unless $$image{$repo};
     my @item = map +{ tag => $_, img => $$image{$repo}{$_} }, rnatsort keys %{$$image{$repo}};
@@ -806,7 +805,7 @@ sub prune_revisions($repo, $conf) {
         key   => sub($item) { $repo },
         major => sub($item) { ($$item{tag} =~ /^r?(\d+)(?:\.(\d+))?$/) ? $1 : undef },
         mtime => sub($item) { parse_date($$item{img}{Created})->epoch },
-        keep  => sub($item) { $$running{substr($$item{img}{Id}, 0, $key_length)} },
+        keep  => sub($item) { $$running{$$item{img}{Id}} },
     );
 }
 
