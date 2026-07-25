@@ -456,38 +456,22 @@ package Image {
     }
 
     sub old_saves($self, $conf=undef) {
-        # Conf: major => 3, history => 3, keep => "3 months"
-        my @files;
-        $conf //= $self->prune_saves;
-        return unless $conf and %$conf;
         my $dirname = $self->save;
         return unless -d $dirname;
-        my $keep_major   = $$conf{major}   || 1;
-        my $keep_minor   = $$conf{minor}   || 1;
-        my $keep_history = $$conf{history} || 1;
-        my $keep_time    = main::parse_date(($$conf{keep} || "1 day") . ' ago')->epoch;
-        my ($major, $keep);
-        for my $f (main::rnatsort($self->list_files($dirname))) {
-            my (undef, undef, $fname) = main::splitpath($f);
-            # Match including tag up to first number "(...:r1).x", "(...:deb12)"
-            # OR, match up to date stamp for untagged files
-            next unless $fname =~ /^(.*:[a-zA-Z_]\d+)/ or $fname =~ /^(.*)_\d{4}-\d\d-\d\d/;
-            my $M = $1;
-            $major //= $M;
-            $keep = 0;
-            $keep = 1 if $keep_time lt stat($f)->mtime;   # Too new, keep it
-            $keep = 1 if $keep_history-- > 0;             # Keep minimum number
-            $keep = 1 if $keep_minor-- > 0;               # Keep minimum number or minor versions
-            if ($M ne $major) {
-                if (--$keep_major > 0) {
-                    $keep = 1;                            # Keep minimum number of major versions
-                    $keep_minor = $$conf{minor} || 1;     # reset minor counter
-                }
-                $major = $M;
-            }
-            push @files, $f unless $keep;
-        }
-        return @files;
+        $conf //= $self->prune_saves;
+
+        my @files = main::rnatsort($self->list_files($dirname));
+        return main::calculate_prune(
+            \@files, $conf,
+            key   => sub($f) { "xx" },
+            major => sub($f) {
+                my (undef, undef, $fname) = main::splitpath($f);
+                ($fname =~ /^(.*:[a-zA-Z_]\d+)/)    ? $1
+              : ($fname =~ /^(.*)_\d{4}-\d\d-\d\d/) ? $1
+              : undef
+            },
+            mtime => sub($f) { stat($f)->mtime },
+        );
     }
 
     sub prerequisites($self) {
@@ -808,43 +792,88 @@ sub get_removable_images {
     return safe_pipe { chomp => 1 }, [qw/ docker images -qaf dangling=true /];# The <none> images
 }
 
-## prune_revisions: Does not use objects beacuse:
-##   1. it was written first
-##   2. The inspect sub below makes a bulk query to docker (faster)
-
 sub prune_revisions($repo, $conf) {
     state $image = images();
     state $running = { map +($_ => 1), containers() };
     state $key_length = %$running ? length((keys %$running)[0]) : 0;
 
-    my $keep_major   = $$conf{major}   || 1;
-    my $keep_minor   = $$conf{minor}   || 1;
-    my $keep_history = $$conf{history} || 1;
-    my $keep_time    = parse_date(($$conf{keep} || "1 day") . ' ago');
+    return unless $$image{$repo};
+    my @item = map +{ tag => $_, img => $$image{$repo}{$_} }, rnatsort keys %{$$image{$repo}};
 
-    my $major;
-    my @prune;
-    for my $v (rnatsort keys %{$$image{$repo}}) {
-        my $img = $$image{$repo}{$v};
-        next unless $v =~ /^r?(\d+)(?:\.(\d+))?$/;# Strict format: r#.#  #.#  r#  #
-        my ($M, $m) = ($1, $2//0);
+    return map "$repo:$$_{tag}",
+    calculate_prune(
+        \@item, $conf,
+        key   => sub($item) { $repo },
+        major => sub($item) { ($$item{tag} =~ /^r?(\d+)(?:\.(\d+))?$/) ? $1 : undef },
+        mtime => sub($item) { parse_date($$item{img}{Created})->epoch },
+        keep  => sub($item) { $$running{substr($$item{img}{Id}, 0, $key_length)} },
+    );
+}
+
+# Maximum of a list of items.
+# First item must be present and defined.
+sub max($n, @x) {
+    for (@x) { $n = $_ if defined($_) and $_ > $n; }
+    $n
+}
+
+# calculate_prune($items, $conf, key => \&fn, major => \&fn, mtime => \&fn)
+#
+# $items: Sorted descending list of items to consider pruning.
+#
+# $conf: prune/keep configuration. E.g., `{ major => 3, minor => 2, history => 5, keep => "3 months" }`
+#
+#    - "major"   is number of major versions to keep, function keeps at least 1.
+#    - "minor"   is number of items within each major version to keep, function keeps at least 1.
+#    - "history" is minimum number of items to keep per key, function keeps at least 1.
+#    - "keep"    is minimum age before an item will be considered for pruning.
+#
+#    If any filter requires keeping an item, it will not be pruned.
+#
+# Keyword arguments (in %o).
+#
+# - key   => Fn($item) -> key: [OPTIONAL] Function extracting classification key of an item.
+#                              Return `undef` to exclude an item from prune consideration.
+#
+# - major => Fn($item) -> key: [REQUIRED] Function extracting major version of an item.
+#                              Return `undef` to exclude an item from prune consideration.
+#
+# - mtime => Fn($item) -> int: [REQUIRED] Function extracting epoch timestamp of item modification time.
+#
+# - keep => Fn($item) -> bool: [OPTIONAL] Function to override pruning, only called if item would
+#                              otherwise be pruned. Such items are excluded from "history" count.
+#                              To exclude item from major/minor counts, return undef from key.
+#
+# Returns
+#
+# List of items which should be pruned.
+#
+sub calculate_prune($items, $conf, %o) {
+    return unless $conf and %$conf;
+    my $keep_major   = max(1, $$conf{major});
+    my $keep_minor   = max(1, $$conf{minor});
+    my $keep_history = max(1, $$conf{history});
+    my $keep_time    = parse_date(($$conf{keep} || "1 day") . ' ago')->epoch;
+    my (%hist, %keys, @prune);
+    for my $item (@$items) {
+        my $key = $o{key} ? $o{key}->($item) : "_";
+        next unless defined($key);
+        my $mm = $o{major}->($item);
+        next unless defined($mm);
+
         my $keep = 0;
-        $major //= $M; # last seen major version
-        $$img{created_dt} //= parse_date($$img{Created});
+        $keys{$key}{$mm} += 1;
+        # Keep if this is a new major and have not exceeded $keep_major
+        # Keep minors only if a major is kept and have not exceeded $keep_minor
+        $keep = 1 if keys(%{$keys{$key}}) <= $keep_major and $keys{$key}{$mm} <= $keep_minor;
+        # Keep if keep count has not exceeded $keep_history
+        $keep = 1 if ($hist{$key} // 0) < $keep_history;
+        # Keep if too new
+        $keep = 1 if !$keep and $keep_time < $o{mtime}->($item);
 
-        $keep = 1 if $$running{substr($$img{Id}, 0, $key_length)};  # Currently running! keep it
-        $keep = 1 if $$img{created_dt} gt $keep_time;               # Too new, keep it
-        $keep = 1 if $keep_history-- > 0;                           # Keep minimum number
-        $keep = 1 if $keep_minor-- > 0;                             # Keep minimum number or minor versions
-        if ($M != $major) {
-            if (--$keep_major > 0) {
-                $keep = 1;                                          # Keep minimum number of major versions
-                $keep_minor = $$conf{minor} || 1;                   # reset minor counter
-            }
-            $major = $M;
-        }
-
-        push @prune, "$repo:$v" unless $keep;
+        $hist{$key} += 1 if $keep;
+        next if $keep or ($o{keep} and $o{keep}->($item));
+        push @prune, $item;
     }
     return @prune;
 }
