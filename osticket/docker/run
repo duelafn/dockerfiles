@@ -21,6 +21,9 @@ fi
 # apache configuration
 [ -d "$ETC_DIR" ] || mkdir -p "$ETC_DIR"
 [ -d "$LOG_DIR" ] || mkdir -p "$LOG_DIR"
+[ -d "$APACHE_LOG_DIR" ]  || install -d -o root -g root "$APACHE_LOG_DIR"
+[ -d "$APACHE_RUN_DIR"  ] || install -d -o root -g root "$APACHE_RUN_DIR"
+[ -d "$APACHE_LOCK_DIR" ] || install -d -o root -g root "$APACHE_LOCK_DIR"
 
 [ -d "$SRC_DIR" ] || git clone https://github.com/osTicket/osTicket.git "$SRC_DIR"
 [ -d "$WWW_DIR" ] || (
@@ -40,8 +43,8 @@ fi
 
     DocumentRoot $WWW_DIR
     <Directory "$WWW_DIR">
-        Options Indexes FollowSymLinks
-        AllowOverride None
+        Options FollowSymLinks
+        AllowOverride All
         Require all granted
     </Directory>
 

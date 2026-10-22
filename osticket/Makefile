@@ -1,6 +1,7 @@
 
 CONTAINER=osticket
 REPOSITORY=cmminc/${CONTAINER}
+TAG=deb13
 
 LOCALENV=../_includes/05_localenv.docker
 
