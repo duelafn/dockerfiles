@@ -1,0 +1,17 @@
+#!/bin/sh
+VERSION='0.1.0';# Created: 2015-04-22
+set -o nounset     # Die if any variable is unset
+set -o errexit     # set +e; COMMAND; set -e to temporarily disable
+
+ETC_DIR=/opt/valkey/etc
+LOG_DIR=/opt/valkey/log
+DATA_DIR=/opt/valkey/data
+
+install -d -o valkey -g valkey "$ETC_DIR" "$LOG_DIR" "$DATA_DIR"
+
+# Ensure we have reasonable config
+[ -f "$ETC_DIR/valkey.conf" ] || install -o valkey -g valkey /etc/valkey/valkey.conf "$ETC_DIR/valkey.conf"
+[ sudo -u valkey cat "$ETC_DIR/valkey.conf" >/dev/null 2>&1 ] || chgrp valkey "$ETC_DIR/valkey.conf"
+[ sudo -u valkey cat "$ETC_DIR/valkey.conf" >/dev/null 2>&1 ] || chmod 0644  "$ETC_DIR/valkey.conf"
+
+exec sudo -u valkey /usr/bin/valkey-server "$ETC_DIR/valkey.conf"

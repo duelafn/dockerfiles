@@ -1,0 +1,86 @@
+#!/bin/bash
+VERSION='1';# Created: 2015-04-22
+set -o nounset     # Die if any variable is unset
+set -o errexit     # set +e; COMMAND; set -e to temporarily disable
+
+cd /opt/valkey
+
+ETC_DIR=/opt/valkey/etc
+LOG_DIR=/opt/valkey/log
+DATA_DIR=/opt/valkey/data
+
+[ -f "$ETC_DIR/.upgrade_version" ] || echo "0" > "$ETC_DIR/.upgrade_version"
+CURRENT_VERSION=$(cat "$ETC_DIR/.upgrade_version")
+
+conffile() {
+    sys="$1"
+    user="$2"
+    bname="$(basename "$1")"
+    if [ -f "$user" ]; then
+        if ! (diff -q "$user" "$sys" >/dev/null); then
+            while true; do
+                cat <<EOF
+Configuration file '$user'
+ ==> Modified (by you or by a script) since installation.
+ ==> Package distributor has shipped an updated version.
+   What would you like to do about it ?  Your options are:
+    Y or I  : install the package maintainer's version
+    N or O  : keep your currently-installed version
+      D     : show the differences between the versions
+      Z     : start a shell to examine the situation
+ The default action is to keep your current version.
+EOF
+                echo -n "*** $bname (Y/I/N/O/D/Z) [default=N] ? "
+                read rv
+                case $rv in
+                    [YyIi]*)    mv -f "$user" "$user.dpkg-old"; cp "$sys" "$user"; break;;
+                    [NnOo]*|"") cp -f "$sys"  "$user.dpkg-dist"; break;;
+                    [Dd]*)      set +e; diff -u "$sys" "$user" | less --quit-if-one-screen; set -e;;
+                    [Zz]*)      cp -f "$sys"  "$user.dpkg-new"; set +e; bash; set -e;;
+                    *)          echo "Try again.";;
+                esac
+            done
+        fi
+    fi
+}
+
+conffile /etc/valkey/valkey.conf "$ETC_DIR/valkey.conf"
+
+if [ -f "$ETC_DIR/valkey.conf" -a "$CURRENT_VERSION" -lt "1" ]; then
+    cat <<EOF
+Protected mode is a layer of security protection, in order to avoid that
+Valkey instances left open on the internet are accessed and exploited.
+
+When protected mode is on and if:
+
+1) The server is not binding explicitly to a set of addresses using the
+   "bind" directive.
+2) No password is configured.
+
+The server only accepts connections from clients connecting from the
+IPv4 and IPv6 loopback addresses 127.0.0.1 and ::1, and from Unix domain
+sockets.
+
+When run in a container, connections from the host machine will trigger
+this protection. If you intend to use passwordless valkey and limit access
+to safe interfaces via the docker -p option, you probably want to disable
+protected-mode.
+
+EOF
+    echo -n "Enable protected-mode (Y/N) [default=N] ? "
+    read rv
+    if (grep -q ^protected-mode "$ETC_DIR/valkey.conf"); then
+        case $rv in
+            [Yy]*)    sed -i '/^protected-mode\s/cprotected-mode yes' "$ETC_DIR/valkey.conf";;
+            [Nn]*|"") sed -i '/^protected-mode\s/cprotected-mode no'  "$ETC_DIR/valkey.conf";;
+        esac
+    else
+        case $rv in
+            [Yy]*)    echo 'protected-mode yes' >> "$ETC_DIR/valkey.conf";;
+            [Nn]*|"") echo 'protected-mode no'  >> "$ETC_DIR/valkey.conf";;
+        esac
+    fi
+fi
+
+
+echo "$VERSION" > "$ETC_DIR/.upgrade_version"

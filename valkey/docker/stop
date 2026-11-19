@@ -1,0 +1,2 @@
+#!/bin/sh
+sudo -u valkey /usr/bin/valkey-cli shutdown
