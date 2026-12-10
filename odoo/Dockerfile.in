@@ -1,0 +1,54 @@
+
+FROM debian:trixie
+MAINTAINER Dean Serenevy <dean@serenevy.net>
+
+VOLUME ["/opt/odoo"]
+
+INCLUDE ../_includes/00_prepare.docker
+
+ENV ODOO_VERSION       20.0
+ENV UID_ODOO           2004
+ENV GID_ODOO           2004
+
+INCLUDE ../_includes/05_localenv.docker
+INCLUDE? localenv.docker
+INCLUDE ../_includes/10_setup.docker
+
+# MAIN
+#-----
+RUN groupadd -g $GID_ODOO odoo
+RUN useradd              \
+    --home /opt/odoo     \
+    --shell /bin/false   \
+    --no-create-home     \
+    --uid $UID_ODOO      \
+    --gid $GID_ODOO      \
+    --comment "odoo,,,"  \
+    odoo
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && apt-get clean
+
+COPY odoo.pgp /etc/apt/keyrings/
+COPY odoo.sources /etc/apt/sources.list.d/
+COPY apt-proxy.conf /etc/apt/apt.conf.d/90_odoo_proxy
+
+RUN bash -c 'mkdir -p /var/lib/odoo && \
+ sed -i "s/ODOO_VERSION/$ODOO_VERSION/g" /etc/apt/sources.list.d/odoo.sources && \
+ apt-get update && apt-get install -y --no-install-recommends \
+    odoo \
+    python3-num2words \
+ && apt-get clean \
+ && rm -rf /usr/share/doc/* /usr/share/man/man*/*'
+
+COPY docker /docker
+
+# CLEANUP
+#--------
+INCLUDE ../_includes/99_cleanup.docker
+
+# RUNNING
+#--------
+EXPOSE 8069 8072
+WORKDIR /opt/odoo
+
+CMD exec /docker/run

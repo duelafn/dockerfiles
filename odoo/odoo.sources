@@ -1,0 +1,5 @@
+
+Types: deb
+URIs: https://nightly.odoo.com/ODOO_VERSION/nightly/deb/
+Suites: ./
+Signed-By: /etc/apt/keyrings/odoo.pgp
